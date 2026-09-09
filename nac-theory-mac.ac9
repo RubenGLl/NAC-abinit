@@ -1,0 +1,48 @@
+# ABINIT build configuration for NAC-abinit
+#
+# Reproduces the build of 2026-09-09 on theory-mac (macOS, MacPorts gcc15 15.2.0 +
+# openmpi, openblas, fftw3, hdf5, netcdf, libxc 4.3.4). Adjust the /opt/local paths
+# to your own package prefix on another machine.
+#
+# Usage, from the top of the source tree:
+#
+#   ./autogen.sh                                   # generates ./configure (~3 min)
+#   mkdir tmp-build && cd tmp-build
+#   ../configure --with-config-file=../nac-theory-mac.ac9
+#   make -j4
+#
+# Binaries land in tmp-build/src/98_main/ (abinit, anaddb). No "make install" needed.
+
+CC="mpicc"
+CXX="mpicxx"
+FC="mpif90"
+F77="mpif77"
+
+CPPFLAGS="-I/opt/local/include"
+LDFLAGS="-L/opt/local/lib"
+FCFLAGS_EXTRA="-ffree-line-length-none -I/opt/local/include"
+
+prefix="/opt/local/abinit-gcc15"
+
+enable_mpi="yes"
+enable_mpi_io="yes"
+
+with_linalg_flavor="openblas"
+with_linalg_libs="-L/opt/local/lib -lopenblas"
+
+with_fft_flavor="fftw3"
+FFTW3_CPPFLAGS="-I/opt/local/include"
+FFTW3_LIBS="-L/opt/local/lib -lfftw3 -lfftw3f"
+
+with_hdf5="yes"
+enable_hdf5_parallel="yes"
+HDF5_CPPFLAGS="-I/opt/local/include"
+HDF5_LIBS="-L/opt/local/lib -lhdf5_hl_fortran -lhdf5_fortran -lhdf5_hl -lhdf5 -lz"
+
+with_netcdf="yes"
+NETCDF_CPPFLAGS="-I/opt/local/include"
+NETCDF_LIBS="-L/opt/local/lib -lnetcdff -lnetcdf"
+
+with_libxc="yes"
+LIBXC_CPPFLAGS="-I/opt/local/include"
+LIBXC_LIBS="-L/opt/local/lib -lxcf90 -lxc"

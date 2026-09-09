@@ -198,9 +198,27 @@ program anaddb
  ! MR: Second- and third-order total energy derivatives calculated with the
  ! magnetic penalty (constrained DFPT) are converted to physically relevant ones here.
  if (abs(dtset%magpen) > tol8) then
-   call ddb_magpen(ddb, ddb_lw, dtset%magpen, dtset%mpatpol, &
- & dtset%mpdir, dtset%mpert, dtset%mpopt,  Crystal%natom, dtset%prtvol, 1, Crystal%ucvol, dtset%timdisp, &
- & Crystal%xred)
+   ! RG: If there is a second list of qvectors, call ddb_magpen two times. Once with mpopt=1
+   ! (only FS calculation) and the NA corrections, and another one with mpopt=2 and fs2rs=1
+   ! (only RS calculation, from the previous FS, without the NA correction).
+   if (dtset%nph2l /= 0 .and. dtset%mpopt == 2) then
+     !Only to compute the NA correction. No prints, no ddb to d2etot.
+     call ddb_magpen(ddb, ddb_lw, dtset%magpen, dtset%mpatpol, &
+   & dtset%mpdir, dtset%mpert, 1, Crystal%natom, dtset%nph2l, &
+   & 0, 0, dtset%qph2l, 1, Crystal%ucvol, dtset%timdisp, &
+   & Crystal%xred, fs2rs=0)
+
+     call ddb_magpen(ddb, ddb_lw, dtset%magpen, dtset%mpatpol, &
+   & dtset%mpdir, dtset%mpert, 2, Crystal%natom, 0, &
+   & 1, dtset%prtvol, dtset%qph2l, 1, Crystal%ucvol, dtset%timdisp, &
+   & Crystal%xred, fs2rs=1)
+
+   else !No correction, or correction with mpopt=1 only
+     call ddb_magpen(ddb, ddb_lw, dtset%magpen, dtset%mpatpol, &
+   & dtset%mpdir, dtset%mpert, dtset%mpopt, Crystal%natom, dtset%nph2l, &
+   & 1, dtset%prtvol, dtset%qph2l, 1, Crystal%ucvol, dtset%timdisp, &
+   & Crystal%xred)
+   end if
 
    if (dtset%freqflag/=0) then
      call ddb_omega_interpol(Crystal%amu, ddb, ddb_lw, dtset%eta, dtset%prefix_outdata, &

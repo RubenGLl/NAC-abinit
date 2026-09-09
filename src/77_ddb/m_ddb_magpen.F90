@@ -53,6 +53,7 @@ module m_ddb_magpen
  public :: magmom           ! Treat first-order magnetic moments (2nd-order mixed derivatives)
  public :: mp_d2etot        ! Treat 2nd-order nonmagnetic derivatives
  public :: asrw0            ! Apply the ASR correction calculated at w=0 at any value of w
+ public :: non_analytic_correction ! Apply the non-analytical correction to the second-order derivatives
 
  private
 
@@ -79,9 +80,15 @@ contains
 !! mpopt = 1 calculate the frozen-magnetic second-order quantities
 !!         2 calculate the spin-relaxed second-order quantities
 !! natom= number of atoms in unit cell
+!! nph2l= number of directions in the second list of wavevectors
 !! ntypat= number of atom types
+!! prtopt= 1 print the results, 0 stay silent (internal calls of the omega interpolation)
+!! qph2l(3,nph2l)= list of phonon wavevector directions along which the non-analytical
+!!                 correction to the second-order derivatives is calculated.
+!!                 The directions are in CARTESIAN COORDINATES
 !! timdisp= 1 calculate the third-order Berry curvatures
 !! ucvol= unit cell volume
+!! fs2rs= (optional) if 1, the routine starts from a precalculated ddb%val_fs
 !!
 !! OUTPUT
 !! ddb= ddb%val updated with the corrected second-order derivatives
@@ -89,27 +96,30 @@ contains
 !! SOURCE
 
  subroutine ddb_magpen(ddb,ddb_lw,&
-& magpen,mpatpol,mpdir,mpert,mpopt,natom, &
-& prtvol,rftyp,ucvol,timdisp,xred)
+& magpen,mpatpol,mpdir,mpert,mpopt,natom,nph2l, &
+& prtopt,prtvol,qph2l,rftyp,ucvol,timdisp,xred, &
+& fs2rs) !optional
 
 !Arguments -------------------------------
 !scalars
- integer,intent(in) :: mpert,mpopt,natom,prtvol,rftyp,timdisp
+ integer,intent(in) :: mpert,mpopt,natom,nph2l,prtopt,prtvol,rftyp,timdisp
+ integer,intent(in),optional :: fs2rs
  real(dp),intent(in) :: magpen,ucvol
 !arrays
  type(ddb_type),intent(inout) :: ddb,ddb_lw
  integer,intent(in) :: mpatpol(2),mpdir(3)
- real(dp),intent(in) :: xred(3,natom)
+ real(dp),intent(in) :: qph2l(3,nph2l),xred(3,natom)
 
 !Local variables -------------------------
 !scalars
- integer :: iblok,ii,jblok,kblok,lblok,nblok,ndim
- integer :: nmat,nmdir,optgb,prtopt
+ integer :: iblok,ii,iphl2,jblok,kblok,lblok,nblok,ndim
+ integer :: fs2rsMP,nmat,nmdir,optgb
  character(len=500) :: msg
  logical :: qeq0
 !arrays
  integer :: rfelfd(4),rfphon(4),rfstrs(4),rfmagn(4),rffreq(4)
  real(dp) :: omega(3),qphnrm(3),qphon(3,3),qpt(3)
+ real(dp),allocatable :: val_nac(:,:,:)
  complex(dpc), allocatable :: barmagsus(:,:),invbarmagsus(:,:)
  complex(dpc), allocatable :: invmagsus(:,:), magsus(:,:), invhmat(:,:)
  complex(dpc), allocatable :: barmmom(:,:),barmmom_tr(:,:),mmom(:,:),mmom_tr(:,:)
@@ -120,12 +130,17 @@ contains
  complex(dpc), allocatable :: lm_epsilon(:,:),dum_phongreen(:,:)
 
 ! *********************************************************************
- write(msg, '(2a,(80a),6a)' ) ch10,('=',ii=1,80),ch10,ch10,&
- ' Constrained DFPT section ',ch10,ch10,&
- ' (Quantities are in atomic units and along Cartesian directions)'
- call wrtout([std_out, ab_out], msg)
 
- prtopt=1
+!If the fixed-spin case has been precalculated, do less stuff
+ fs2rsMP=0; if (present(fs2rs)) fs2rsMP=fs2rs
+
+ if (prtopt==1) then
+   write(msg, '(2a,(80a),6a)' ) ch10,('=',ii=1,80),ch10,ch10,&
+   ' Constrained DFPT section ',ch10,ch10,&
+   ' (Quantities are in atomic units and along Cartesian directions)'
+   call wrtout([std_out, ab_out], msg)
+ end if
+
  if (magpen<zero) then
    nmat= 1
  else if (magpen>zero) then
@@ -146,9 +161,13 @@ contains
  ABI_MALLOC(zfield,(ndim,(natom+5)*3))
  ABI_MALLOC(zfield_tr,((natom+5)*3,ndim))
 
- ABI_MALLOC(ddb%val_fs,(2,ddb%msize,ddb%nblok))
+ if (.not. allocated(ddb%val_fs)) then
+   ABI_MALLOC(ddb%val_fs,(2,ddb%msize,ddb%nblok))
+ end if
 ! if (mpopt==2) ABI_MALLOC(ddb%val_rs,(2,ddb%msize,ddb%nblok))
- ABI_MALLOC(ddb%val_rs,(2,ddb%msize,ddb%nblok))
+ if (.not. allocated(ddb%val_rs)) then
+   ABI_MALLOC(ddb%val_rs,(2,ddb%msize,ddb%nblok))
+ end if
 
  ABI_MALLOC(ifcmat,(3*natom,3*natom))
  ABI_MALLOC(ifcmat_fm,(3*natom,3*natom))
@@ -158,6 +177,12 @@ contains
  ABI_MALLOC(zeff_tr,(3*natom,3))
  ABI_MALLOC(lm_epsilon,(3,3))
  ABI_MALLOC(dum_phongreen,(3*natom,3*natom))
+
+ !Working copy used to apply the non-analytical correction for each qph2l direction
+ !without altering the block baked for the downstream consumers.
+ if (nph2l /= 0) then
+   ABI_MALLOC(val_nac,(2,ddb%msize,ddb%nblok))
+ end if
 
  nblok=ddb%nblok
  do kblok=1,nblok
@@ -179,17 +204,19 @@ contains
      rfmagn(1:2)= 2
    end if
 
-   write(msg, '(1a,(80a),2a,3f16.8,2a,f16.8,a)' ) ch10,('-',ii=1,80),ch10, &
-   ' q point  ', qphon(:,1),ch10,&
-   ' frequency', ddb%omega(1,kblok), ch10
-   call wrtout([std_out, ab_out], msg)
+   if (prtopt==1) then
+     write(msg, '(1a,(80a),2a,3f16.8,2a,f16.8,a)' ) ch10,('-',ii=1,80),ch10, &
+     ' q point  ', qphon(:,1),ch10,&
+     ' frequency', ddb%omega(1,kblok), ch10
+     call wrtout([std_out, ab_out], msg)
+   end if
 
    call ddb%get_block(iblok, qphon, qphnrm, rfphon, rfelfd, rfstrs, rftyp, &
   & mpatpol=mpatpol,mpdir=mpdir,omega=omega,rfmagn=rfmagn)
 
    ! Calculate and write the spin-susceptibility matrices
    if (iblok /= 0) then
-     if (prtvol>1) then
+     if (prtvol>1 .and. prtopt==1) then
        if (magpen<zero) then
          write(msg, '(2a)' ) ' Spin susceptibility (Uniform Zeeman) ',ch10
          call wrtout([std_out, ab_out], msg)
@@ -199,13 +226,18 @@ contains
        end if
      end if
 
-     call local_spinsus(barmagsus,ddb,iblok,invbarmagsus,invmagsus,invhmat,magpen,magsus,&
-   & mpatpol,mpdir,mpert,natom,ndim,nmdir,prtopt,prtvol,qpt,xred)
+     if (fs2rsMP==1) then
+       call local_spinsus(barmagsus,ddb,iblok,invbarmagsus,invmagsus,invhmat,magpen,magsus,&
+     & mpatpol,mpdir,mpert,natom,ndim,nmdir,prtopt,prtvol,qpt,xred,fs2rsMP,ddb%val_fs)
+     else
+       call local_spinsus(barmagsus,ddb,iblok,invbarmagsus,invmagsus,invhmat,magpen,magsus,&
+     & mpatpol,mpdir,mpert,natom,ndim,nmdir,prtopt,prtvol,qpt,xred)
+     end if
 
    end if
 
    ! Calculate and write the induced magnetic moments
-   if (prtvol>1) then
+   if (prtvol>1 .and. prtopt==1) then
      write(msg, '(2a,(80a),4a)' ) ch10,('-',ii=1,80),ch10,ch10,&
      ' First-order magnetic moments ',ch10
      call wrtout([std_out, ab_out], msg)
@@ -260,33 +292,82 @@ contains
  & mpatpol=mpatpol,mpdir=mpdir,omega=omega,rfmagn=rfmagn)
 
    if (iblok /= 0 .or. jblok /=0 .or. lblok/=0) then
-     call magmom(barmmom,barmmom_tr,ddb,invbarmagsus,invhmat,iblok,jblok,lblok,magpen,magsus,mmom,mmom_tr,&
-   & mpatpol,mpdir,mpert,natom,ndim,nmdir,prtopt,prtvol,qpt,xred,zfield,zfield_tr)
+     if (fs2rsMP==1) then
+       call magmom(barmmom,barmmom_tr,ddb,invbarmagsus,invhmat,iblok,jblok,lblok,magpen,magsus,mmom,mmom_tr,&
+     & mpatpol,mpdir,mpert,natom,ndim,nmdir,prtopt,prtvol,qpt,xred,zfield,zfield_tr,fs2rsMP,ddb%val_fs)
+     else
+       call magmom(barmmom,barmmom_tr,ddb,invbarmagsus,invhmat,iblok,jblok,lblok,magpen,magsus,mmom,mmom_tr,&
+     & mpatpol,mpdir,mpert,natom,ndim,nmdir,prtopt,prtvol,qpt,xred,zfield,zfield_tr)
+     end if
    end if
 
    !Now calculate the non-magnetic second-order quantities
-   write(msg, '(2a,(80a),4a)' ) ch10,('-',ii=1,80),ch10,ch10,&
-   ' Second-order linear-response tensors ',ch10
-   call wrtout([std_out, ab_out], msg)
+   if (prtopt==1) then
+     write(msg, '(2a,(80a),4a)' ) ch10,('-',ii=1,80),ch10,ch10,&
+     ' Second-order linear-response tensors ',ch10
+     call wrtout([std_out, ab_out], msg)
+   end if
 
    !Convert ddb%val to second-order energies
    call ddb%to_d2etot(ddb%val,kblok,0,qeq0,qphon,qphnrm,ucvol,optgb,omega=omega)
 
+   !On the second call to ddb_magpen (nph2l/=0 and mpopt=2) ddb%val_fs has also
+   !to be transformed into second-order energies.
+   if (fs2rsMP==1) then
+     call ddb%to_d2etot(ddb%val_fs,kblok,0,qeq0,qphon,qphnrm,ucvol,optgb,omega=omega)
+   end if
+
    !Convert second-order derivatives to diferent magnetic boundary conditions
-   call mp_d2etot(barmagsus,ddb,kblok,magsus,mpert,mpopt,natom, &
- & ndim,zfield,zfield_tr)
+   if (fs2rsMP==1) then
+     call mp_d2etot(barmagsus,ddb,kblok,magsus,mpert,mpopt,natom, &
+   & ndim,zfield,zfield_tr,fs2rsMP,ddb%val_fs,ddb%val_rs)
+   else
+     call mp_d2etot(barmagsus,ddb,kblok,magsus,mpert,mpopt,natom, &
+   & ndim,zfield,zfield_tr)
+   end if
 
    !Convert second-order energies to the physical quantities of ddb%val
    call ddb%to_d2etot(ddb%val,kblok,1,qeq0,qphon,qphnrm,ucvol,optgb,omega=omega)
    call ddb%to_d2etot(ddb%val_fs,kblok,1,qeq0,qphon,qphnrm,ucvol,optgb,omega=omega)
    if (mpopt==2) call ddb%to_d2etot(ddb%val_rs,kblok,1,qeq0,qphon,qphnrm,ucvol,optgb,omega=omega)
 
-   !Print the physical quantities in the new magnetic boundary conditions
-   if (prtopt==1) then
-     if (mpopt==1) then
-       call mp_d2etot_print(ddb,ddb%val_fs,kblok,mpert,natom,nblok,1,omega,qeq0,qphnrm,qphon,ddb%msize)
-     else if (mpopt==2) then
+   !Print the physical quantities in the new magnetic boundary conditions,
+   !adding the non-analytical correction when a second list of directions is given.
+   if (nph2l /= 0) then
+     !CAUTION: the non-analytical correction is applied to the fixed-spin
+     !quantities. It is direction-dependent, so the fixed-spin matrix is
+     !printed for every direction of the qph2l list (each one built on a
+     !pristine copy val_nac). The first direction is then baked into
+     !ddb%val_fs for the downstream consumers (omega interpolation, ddb%val,
+     !and the correction removal performed later in anaddb).
+     if (prtopt==1 .and. mpopt==1) then
+       do iphl2= 1, nph2l
+         val_nac(:,:,:)= ddb%val_fs(:,:,:)
+         call non_analytic_correction(iblok,mpatpol,mpdir,mpert,&
+       & natom,ndim,nmdir,1,qph2l(:,iphl2),ucvol,val_nac)
+         write(msg, '(2a,3f16.8,a)' ) ch10,&
+       & ' Non-analytical correction along the direction q = ',qph2l(:,iphl2),ch10
+         call wrtout([std_out, ab_out], msg)
+         call mp_d2etot_print(ddb,val_nac,kblok,mpert,natom,nblok,1,omega,qeq0,qphnrm,qphon,ddb%msize)
+       end do
+     end if
+
+     !Bake the first direction into ddb%val_fs for the downstream consumers.
+     call non_analytic_correction(iblok,mpatpol,mpdir,mpert,&
+   & natom,ndim,nmdir,1,qph2l(:,1),ucvol,ddb%val_fs)
+
+     !The relaxed-spin matrix keeps its (recomputed) treatment, printed as is.
+     if (prtopt==1 .and. mpopt==2) then
        call mp_d2etot_print(ddb,ddb%val_rs,kblok,mpert,natom,nblok,2,omega,qeq0,qphnrm,qphon,ddb%msize)
+     end if
+   else
+     !No second list of directions: print the analytic (uncorrected) tensors.
+     if (prtopt==1) then
+       if (mpopt==1) then
+         call mp_d2etot_print(ddb,ddb%val_fs,kblok,mpert,natom,nblok,1,omega,qeq0,qphnrm,qphon,ddb%msize)
+       else if (mpopt==2) then
+         call mp_d2etot_print(ddb,ddb%val_rs,kblok,mpert,natom,nblok,2,omega,qeq0,qphnrm,qphon,ddb%msize)
+       end if
      end if
    end if
 
@@ -423,6 +504,9 @@ contains
  ABI_FREE(lm_epsilon)
  ABI_FREE(dum_phongreen)
  ABI_FREE(invhmat)
+ if (nph2l /= 0) then
+   ABI_FREE(val_nac)
+ end if
 
  end subroutine ddb_magpen
 !!***
@@ -573,14 +657,18 @@ contains
  call zgetri( ndim, work1, ndim, ipiv, work, lwork, info )
  ABI_CHECK(info == 0, sjoin('zgetri returned:', itoa(info)))
 
- if (fs2rs_==1) then
+ if (fs2rs_==1) then !Not entered on the first call to ddb_magpen. Only on the
+                     !second one and on the omega interpolation.
    magsus=work1
    ABI_SFREE(ipiv)
    ABI_SFREE(work1)
    ABI_SFREE(work2)
    ABI_SFREE(work)
-   return
+   !The internal call from m_ddb_omega (prtopt==0) wants no printing at all.
+   if (prtopt==0) return
  end if
+
+ if (fs2rs_==0) then !Not wanted on the second call to ddb_magpen in anaddb.F90
 
  call zgetrf( ndim, ndim, work2, ndim, ipiv, info )
  ABI_CHECK(info == 0, sjoin('zgetrf returned:', itoa(info)))
@@ -605,6 +693,39 @@ contains
  ABI_FREE(ipiv)
  ABI_FREE(work1)
  ABI_FREE(work2)
+
+ !RG: TMP shift of invmagsus for CrSBr (Bulk or Monolayer)
+ ! do irow= 1, ndim
+ !    invmagsus(irow,irow)= invmagsus(irow,irow) - 2.072d-4
+ ! end do
+ ! invmagsus(1,3)= invmagsus(1,3) + 1.924d-4
+ ! invmagsus(2,4)= invmagsus(2,4) + 1.924d-4
+ ! invmagsus(3,1)= invmagsus(3,1) + 1.924d-4
+ ! ! invmagsus(4,2)= invmagsus(4,2) + 1.924d-4
+ ! do irow= 1, ndim
+ !    invmagsus(irow,irow)= invmagsus(irow,irow) - 1.59692585d-4
+ ! end do
+ ! invmagsus(1,3)= invmagsus(1,3) + 1.5920267927d-4
+ ! invmagsus(2,4)= invmagsus(2,4) + 1.5920267927d-4
+ ! invmagsus(5,7)= invmagsus(5,7) + 1.5920267927d-4
+ ! invmagsus(6,8)= invmagsus(6,8) + 1.5920267927d-4
+ ! invmagsus(7,5)= invmagsus(7,5) + 1.5920267927d-4
+ ! invmagsus(8,6)= invmagsus(8,6) + 1.5920267927d-4
+ ! invmagsus(3,1)= invmagsus(3,1) + 1.5920267927d-4
+ ! invmagsus(4,2)= invmagsus(4,2) + 1.5920267927d-4
+ ! do irow= 1, ndim
+ !    invmagsus(irow,irow)= invmagsus(irow,irow) - 1.957567944d-4
+ ! end do
+ ! invmagsus(1,3)= invmagsus(1,3) + 1.9515624d-4
+ ! invmagsus(2,4)= invmagsus(2,4) + 1.9515624d-4
+ ! invmagsus(5,7)= invmagsus(5,7) + 1.9515624d-4
+ ! invmagsus(6,8)= invmagsus(6,8) + 1.9515624d-4
+ ! invmagsus(7,5)= invmagsus(7,5) + 1.9515624d-4
+ ! invmagsus(8,6)= invmagsus(8,6) + 1.9515624d-4
+ ! invmagsus(3,1)= invmagsus(3,1) + 1.9515624d-4
+ ! invmagsus(4,2)= invmagsus(4,2) + 1.9515624d-4
+
+ end if !fs2rs_==0
 
  if (prtopt==1.and.prtvol>1) then
 
@@ -860,8 +981,10 @@ contains
    mmom_tr=matmul(barmmom_tr,invhmat)
  else if (fs2rs_==1) then
    mmom=-matmul(magsus,zfield)
+   mmom_alt=mmom !RG: TMP? COMPARE WITH OFFICIAL VERSION
    mmom_tr=-matmul(zfield_tr,magsus)
-   return
+   ! RG: The internal call from m_ddb_omega (prtopt==0) wants no printing at all.
+   if (prtopt==0) return
  end if
 
  if (prtopt==1.and.prtvol>1) then
@@ -2264,6 +2387,548 @@ contains
 
  end subroutine mp_d3etot_print
 !!***
+
+!!****f* m_ddb_magpen/non_analytic_correction
+!! NAME
+!!  non_analytic_correction
+!!
+!! FUNCTION
+!!  Add (opt=1) or remove (opt=0) the non-analytical (LO-TO-like) correction to
+!!  the second-order derivatives at q->0, for a single limiting direction qvec.
+!!  The correction is built from the (electric + spin) Born effective charges and
+!!  forces, screened by q.epsilon.q (epsilon-only screening).
+!!
+!! INPUTS
+!!  iblok= index of the DDB block to correct
+!!  mpatpol(2)= first and last magnetic atom of the penalty
+!!  mpdir(3)= active magnetic directions (1=active, 0=inactive)
+!!  mpert= maximum number of perturbations
+!!  natom= number of atoms in the unit cell
+!!  ndim= dimension of the square spin susceptibilities (nmat*nmdir)
+!!  nmdir= number of active magnetic directions
+!!  opt= 1 add the correction / 0 remove the correction
+!!  qvec(3)= limiting q->0 direction (Cartesian) along which the correction is built
+!!  ucvol= unit cell volume
+!!
+!! SIDE EFFECTS
+!!  blkval_fs= second-order derivatives, corrected in place
+!!
+!! SOURCE
+
+ subroutine non_analytic_correction(iblok,mpatpol,mpdir,mpert,&
+& natom,ndim,nmdir,opt,qvec,ucvol,blkval_fs)
+
+!Arguments -------------------------------
+!scalars
+ integer,intent(in) :: iblok,mpert,natom,nmdir,ndim,opt
+ real(dp),intent(in) :: ucvol
+!arrays
+ integer,intent(in) :: mpatpol(2),mpdir(3)
+ real(dp),intent(in) :: qvec(3)
+ real(dp),intent(inout),optional :: blkval_fs(2,3,mpert,3,mpert,1)
+
+!Local variables -------------------------
+!scalars
+ integer :: iat1,iat2,icol,idir1,idir2,ipert1,ipert2,irow
+ integer :: ipert1_red,ipert2_red,idir1_red,idir2_red
+ complex(dpc) :: correction,dielecq
+ character(len=500) :: msg
+!arrays
+ complex(dpc) :: dielec(3,3),bornA(3,3*natom),forcesA(3*natom,3)
+ complex(dpc) :: bornAq(3*natom),forcesAq(3*natom)
+ complex(dpc) :: bornS(3,ndim),forcesS(ndim,3)
+ complex(dpc) :: bornSq(ndim),forcesSq(ndim)
+
+! *********************************************************************
+
+!Extract the dielectric tensor (already converted to epsilon by to_d2etot with
+!option=1) from the electric-field/electric-field block.
+ ipert1= natom + 2
+ ipert2= natom + 2
+ do idir2= 1, 3
+   do idir1= 1, 3
+     dielec(idir1,idir2)= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+   & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc)
+   end do
+ end do
+
+!Project the dielectric tensor onto the limiting direction (a scalar)
+ dielecq= sum( qvec * matmul(dielec,qvec) )
+
+!Guard against a vanishing q.epsilon.q (would blow up the correction)
+ if (abs(dielecq) < tol12) then
+   write(msg,'(3a)') 'q.epsilon.q is (nearly) zero along this direction.',ch10,&
+&  'Cannot apply the non-analytical correction.'
+   ABI_ERROR(msg)
+ end if
+
+!Atomic Born effective charges and forces, and their projection
+ ipert1= natom + 2
+ do ipert2= 1, natom
+   do idir2= 1, 3
+     icol=(ipert2-1)*3 + idir2
+     do idir1= 1, 3
+       irow= idir1
+       bornA(irow,icol)= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+     & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc)
+       forcesA(icol,irow)= cmplx(blkval_fs(1,idir2,ipert2,idir1,ipert1,iblok), &
+     & blkval_fs(2,idir2,ipert2,idir1,ipert1,iblok),kind=dpc)
+     end do
+   end do
+ end do
+
+ bornAq= matmul(qvec,bornA)
+ forcesAq= matmul(forcesA,qvec)
+
+!Spin Born effective charges and forces, and their projection
+ ipert1= natom + 2
+ ipert2_red= 0
+ do iat2= mpatpol(1), mpatpol(2)
+   ipert2= natom + 11 + iat2
+   ipert2_red= ipert2_red + 1
+   idir2_red= 0
+   do idir2= 1, 3
+     if (mpdir(idir2)==0) cycle
+     idir2_red= idir2_red + 1
+     icol= idir2_red + (ipert2_red-1)*nmdir
+     do idir1= 1, 3
+       irow= idir1
+       bornS(irow,icol)= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+     & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc)
+       forcesS(icol,irow)= cmplx(blkval_fs(1,idir2,ipert2,idir1,ipert1,iblok), &
+     & blkval_fs(2,idir2,ipert2,idir1,ipert1,iblok),kind=dpc)
+     end do
+   end do
+ end do
+
+ bornSq= matmul(qvec,bornS)
+ forcesSq= matmul(forcesS,qvec)
+
+!Phonon-phonon part
+ do ipert2= 1, natom
+   do idir2= 1, 3
+     icol=(ipert2-1)*3 + idir2
+     do ipert1= 1, natom
+       do idir1= 1, 3
+         irow= (ipert1-1)*3 + idir1
+         if (opt == 1) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) + four_pi/ucvol/dielecq * &
+         & forcesAq(irow)*bornAq(icol)
+         else if (opt == 0) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) - four_pi/ucvol/dielecq * &
+         & forcesAq(irow)*bornAq(icol)
+         end if
+         blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok)= real(correction)
+         blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok)= aimag(correction)
+       end do
+     end do
+   end do
+ end do
+
+!Spin-spin part
+ ipert2_red= 0
+ do iat2= mpatpol(1), mpatpol(2)
+   ipert2= natom + 11 + iat2
+   ipert2_red= ipert2_red + 1
+   idir2_red= 0
+   do idir2= 1, 3
+     if (mpdir(idir2)==0) cycle
+     idir2_red= idir2_red + 1
+     icol=idir2_red+(ipert2_red-1)*nmdir
+     ipert1_red= 0
+     do iat1= mpatpol(1), mpatpol(2)
+       ipert1= natom + 11 + iat1
+       ipert1_red= ipert1_red + 1
+       idir1_red= 0
+       do idir1= 1, 3
+         if (mpdir(idir1)==0) cycle
+         idir1_red= idir1_red + 1
+         irow=idir1_red+(ipert1_red-1)*nmdir
+         if (opt == 1) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) + four_pi/ucvol/dielecq * &
+         & forcesSq(irow)*bornSq(icol)
+         else if (opt == 0) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) - four_pi/ucvol/dielecq * &
+         & forcesSq(irow)*bornSq(icol)
+         end if
+         blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok)= real(correction)
+         blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok)= aimag(correction)
+       end do
+     end do
+   end do
+ end do
+
+!Spin-phonon part
+ do ipert2= 1, natom
+   do idir2= 1, 3
+     icol=(ipert2-1)*3 + idir2
+     ipert1_red= 0
+     do iat1= mpatpol(1), mpatpol(2)
+       ipert1= natom + 11 + iat1
+       ipert1_red= ipert1_red + 1
+       idir1_red= 0
+       do idir1= 1, 3
+         if (mpdir(idir1)==0) cycle
+         idir1_red= idir1_red + 1
+         irow=idir1_red+(ipert1_red-1)*nmdir
+         if (opt == 1) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) + four_pi/ucvol/dielecq * &
+         & forcesSq(irow)*bornAq(icol)
+         else if (opt == 0) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) - four_pi/ucvol/dielecq * &
+         & forcesSq(irow)*bornAq(icol)
+         end if
+         blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok)= real(correction)
+         blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok)= aimag(correction)
+       end do
+     end do
+   end do
+ end do
+
+!Phonon-spin part
+ ipert2_red= 0
+ do iat2= mpatpol(1), mpatpol(2)
+   ipert2= natom + 11 + iat2
+   ipert2_red= ipert2_red + 1
+   idir2_red= 0
+   do idir2= 1, 3
+     if (mpdir(idir2)==0) cycle
+     idir2_red= idir2_red + 1
+     icol=idir2_red+(ipert2_red-1)*nmdir
+     do ipert1= 1, natom
+       do idir1= 1, 3
+         irow= (ipert1-1)*3 + idir1
+         if (opt == 1) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) + four_pi/ucvol/dielecq * &
+         & forcesAq(irow)*bornSq(icol)
+         else if (opt == 0) then
+           correction= cmplx(blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok), &
+         & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),kind=dpc) - four_pi/ucvol/dielecq * &
+         & forcesAq(irow)*bornSq(icol)
+         end if
+         blkval_fs(1,idir1,ipert1,idir2,ipert2,iblok)= real(correction)
+         blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok)= aimag(correction)
+       end do
+     end do
+   end do
+ end do
+
+ end subroutine non_analytic_correction
+!!***
+
+
+!----------------------------------------------
+!----------------------------------------------
+!----------------------------------------------
+
+
+!    !!****f* m_ddb_magpen/non_analytic_correction_extended
+! !! NAME
+! !!  non_analytic_correction
+! !!
+! !! FUNCTION
+! !!  Add the non analytic corrections to the second-order derivatives
+! !!  at q->0.
+! !!ñ
+! !! INPUTS
+! !!  blkval_fs
+! !!  natom= number of atoms in the unit cell
+! !!  ndim = dimension of the square susceptibilities
+! !! opt = 1 (add  the corrections)
+! !! opt = 0 (remove the corrections)
+! !! OUTPUT
+! !!  blkval_fs
+! !!
+! !!
+! !! SOURCE
+
+!    subroutine non_analytic_correction_extended(iblok,mpatpol,mpdir,mpert,&
+!    & natom,ndim,nph2l,nmdir,opt,qph2l,ucvol,blkval_fs)
+
+
+! !Arguments -------------------------------
+! !scalars
+!       integer,intent(in) :: iblok,mpert,natom,nmdir,ndim,nph2l,opt
+!       real(dp),intent(in) :: ucvol
+! !arrays
+!       real(dp),intent(in) :: qph2l(3, nph2l)
+!       integer,intent(in) :: mpatpol(2),mpdir(3)
+!       real(dp),intent(inout),optional :: blkval_fs(2,3,mpert,3,mpert,1)
+! !Local variables -------------------------
+! !scalars
+!       integer :: iat1,iat2,icol,idir1,idir2,ipert1,ipert2,irow,i,ii,j
+!       integer :: ipert1_red,ipert2_red,idir1_red,idir2_red
+!       complex(dpc) :: correction,dielecq,macmagsusq,magnetoelecq,magnetoelec_trq
+!       character(len=1000) :: msg
+! !arrays
+!       complex(dpc) :: MMatrix(2,2), InvMMatrix(2,2)
+!       complex(dpc) :: d2elec(3,3), dielec(3,3),Idty(3,3),bornA(6,3*natom),forcesA(3*natom,6),macmagsus(3,3),magnetoelec(3,3),magnetoelec_tr(3,3)
+!       complex(dpc) :: bornAq(3*natom),forcesAq(3*natom)
+!       complex(dpc) :: bornS(6,ndim),forcesS(ndim,6)
+!       complex(dpc) :: bornA_project(2,3*natom),forcesA_project(3*natom,2), bornS_project(2,ndim),forcesS_project(ndim,2) 
+!       complex(dpc) :: correctionsoloA(3*natom,3*natom), correctionsoloS(ndim,ndim), correctionsoloSA(ndim,3*natom) ,correctionsoloAS(3*natom,ndim)
+!       real(dp):: qvec(3), P(6,2), P_tr(2,6)
+
+! !! for the moment lets choose only the first q vector in qph2l
+! !! TO DO: NORMALIZATION OF THIS VECTORS
+!       qvec = qph2l(:,1)
+
+! !! Construct the 6x6 M matrix (Resta'2011)
+
+!       !! Dielectric tensor and project (Physical!!)
+!       ipert2= natom + 2
+!       ipert1 = natom + 2
+!       do idir2 = 1, 3
+!          do idir1 = 1, 3
+!             d2elec(idir1,idir2)=  cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!             & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16)
+!             dielec(idir1,idir2) = d2elec(idir1,idir2) !!
+!          end do
+!       end do
+
+!       dielecq = sum( qvec * matmul(dielec, qvec) )
+
+
+!       !! Macroscopic Magnetic Susceptibility and project
+
+!       ipert1= natom + 5
+!       ipert2= natom + 5
+!       do idir2= 1, 3
+!          do idir1= 1, 3
+!             macmagsus(idir1,idir2) =  cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!             & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16) / ucvol !! Add the volumnes, not donde  in ddb%to_2etot
+!          end do
+!       end do
+
+!       macmagsusq = sum( qvec * matmul(macmagsus, qvec) )
+
+
+!       !! Magnetoelectric tensor and project
+
+!       ipert1= natom + 2
+!       ipert2= natom + 5
+!       do idir2= 1, 3
+!          do idir1= 1, 3
+!             magnetoelec(idir1,idir2) = cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!             & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16) / ucvol
+!             magnetoelec_tr(idir2,idir1) = cmplx(blkval_fs(1,idir2,ipert2,idir1, ipert1,iblok), &
+!             & blkval_fs(2,idir2,ipert2,idir1,ipert1,iblok),16) / ucvol
+!          end do
+!       end do
+
+!       magnetoelecq = sum( qvec * matmul(magnetoelec, qvec) )
+!       magnetoelec_trq = sum( qvec * matmul(magnetoelec_tr, qvec) )
+
+!       !! Construct the 2x2 M Matrix  and invert
+
+!       MMatrix(1,1) = dielecq
+!       MMatrix(1,2) = magnetoelecq !! Puede que esto sea al revés?
+!       MMatrix(2,1) = magnetoelec_trq
+!       MMatrix(2,2) = macmagsusq
+
+!       !! Analytic formula for a 2x2 matrix inversion
+!       InvMMatrix(1,1) =  MMatrix(2,2) / (MMatrix(1,1)*MMatrix(2,2) - MMatrix(1,2)*MMatrix(2,1))
+!       InvMMatrix(1,2) = -MMatrix(1,2) / (MMatrix(1,1)*MMatrix(2,2) - MMatrix(1,2)*MMatrix(2,1))
+!       InvMMatrix(2,1) = -MMatrix(2,1) / (MMatrix(1,1)*MMatrix(2,2) - MMatrix(1,2)*MMatrix(2,1))
+!       InvMMatrix(2,2) =  MMatrix(1,1) / (MMatrix(1,1)*MMatrix(2,2) - MMatrix(1,2)*MMatrix(2,1))
+
+! ! Build projector P
+!       P = (0)
+!       P_tr = (0)
+!       do i = 1, 3
+!          P(i,1) = qvec(i) 
+!          P(i+3,2) = qvec(i)
+!          P_tr(1,i) = qvec(i)
+!          P_tr(2,i+3) = qvec(i)
+!       end do
+
+! !! Atomic born effective charges and forces (Electric and Magnetic) and project
+!       i = 0
+!       do ipert1=natom+2,natom+5
+!          !exclude strain perturbation
+!          if (ipert1==natom+3.or.ipert1==natom+4) cycle
+!          do ipert2= 1, natom
+!             do idir2 = 1, 3
+!                icol=(ipert2-1)*3 + idir2
+!                do idir1 = 1, 3
+!                   irow= idir1 + i !! When ipert1=natom+2 (i=0), When ipert1=natom+5 (i=3),
+!                   bornA(irow,icol)=  cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                   & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16)
+!                   forcesA(icol,irow)=  cmplx(blkval_fs(1,idir2,ipert2,idir1, ipert1,iblok), &
+!                   & blkval_fs(2,idir2,ipert2,idir1,ipert1,iblok),16)
+!                end do
+!             end do
+!          end do
+!          i = i +3
+!       end do
+
+!       bornAq = matmul(qvec,BornA(1:3, :)) !! PARA ELEIMINAR LA PARTE DE SOLO CAMPO ELECTRICO QUE CALCULA ANADDB STANDARD
+!       forcesAq = matmul(forcesA(:, 1:3),qvec)
+
+!       bornA_project = matmul(P_tr,BornA) 
+!       forcesA_project = matmul(forcesA,P)
+
+
+! !! Spin born effective charges and forces (Electric and Magnetic)  and project
+!       i = 0
+!       do ipert1=natom+2,natom+5
+!          !exclude strain perturbation
+!          if (ipert1==natom+3.or.ipert1==natom+4) cycle
+!          ipert2_red = 0
+!          do iat2= mpatpol(1), mpatpol(2)
+!             ipert2= natom + 11 + iat2
+!             ipert2_red= ipert2_red + 1
+!             idir2_red = 0
+!             do idir2 = 1, 3
+!                if(mpdir(idir2)==0) cycle
+!                idir2_red= idir2_red + 1
+!                icol = idir2_red + (ipert2_red-1)*nmdir
+!                do idir1 = 1, 3
+!                   irow= idir1 + i !! When ipert1=natom+2 (i=0), When ipert1=natom+5 (i=3),
+!                   bornS(irow,icol)=  cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                   & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16)
+!                   forcesS(icol,irow)=  cmplx(blkval_fs(1,idir2,ipert2,idir1, ipert1,iblok), &
+!                   & blkval_fs(2,idir2,ipert2,idir1,ipert1,iblok),16)
+!                   ! write(msg,'(a,a,a,a,a,4(I3,1X),a,a,es16.8,a,es16.8,a,a)') ch10, &
+!                   !    repeat('=',80), ch10, ch10, &
+!                   !    ' NAC: ip1 id1 ip2 id2 = ', &
+!                   !    irow, icol, ipert2, idir2, &
+!                   !    ' Spin Z = (', &
+!                   !    '', &                 ! empty string for clean separation
+!                   !    real(forcesS(icol,irow)), &
+!                   !    ',', &
+!                   !    aimag(forcesS(icol,irow)), &
+!                   !    ')', &
+!                   !    ch10
+!                   ! call wrtout([std_out, ab_out], msg)
+!                end do
+!             end do
+!          end do
+!          i = i +3
+!       end do
+
+!       bornS_project = matmul(P_tr,BornS) 
+!       forcesS_project = matmul(forcesS,P)
+
+
+! !! ADDING THE CORRECTIONS !!!!
+! !Now we take only the Phonon part and add the corrections
+
+!       correctionsoloA = four_pi / ucvol * matmul(forcesA_project,matmul(InvMMatrix,bornA_project)) !! 3Nx3N matrix
+
+!       do ipert2= 1, natom
+!          do idir2 = 1, 3
+!             icol=(ipert2-1)*3 + idir2
+!             do ipert1 = 1, natom
+!                do idir1 = 1, 3
+!                   irow= (ipert1-1)*3 + idir1
+!                   if (opt == 1) then
+!                      correction = cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                      & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16) + correctionsoloA(irow,icol) !! Debería ser un número
+!                   else if (opt == 0) then !! REMOVE ONLY THE ELECTRIC PART THAT ANADDB ALREADY COMMPUTES
+!                      correction = cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                      & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16) - four_pi / ucvol / dielecq *&
+!                      & forcesAq(irow)*bornAq(icol) !!Deberia ser un numero
+!                   end if
+!                   blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok) = real(correction)
+!                   blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok) = aimag(correction)
+!                end do
+!             end do
+!          end do
+!       end do
+
+
+! !Now the spin part aand add the corrections
+
+
+!       correctionsoloS = four_pi / ucvol  * matmul(forcesS_project,matmul(InvMMatrix,bornS_project)) !! ndimxndim Matrix
+
+!       ipert2_red= 0
+!       do iat2= mpatpol(1), mpatpol(2)
+!          ipert2= natom + 11 + iat2
+!          ipert2_red= ipert2_red + 1
+!          idir2_red= 0
+!          do idir2= 1, 3
+!             if (mpdir(idir2)==0) cycle
+!             idir2_red= idir2_red + 1
+!             icol=idir2_red+(ipert2_red-1)*nmdir
+!             ipert1_red=0
+!             do iat1= mpatpol(1), mpatpol(2)
+!                ipert1= natom + 11 + iat1
+!                ipert1_red= ipert1_red + 1
+!                idir1_red= 0
+!                do idir1= 1, 3
+!                   if (mpdir(idir1)==0) cycle
+!                   idir1_red=idir1_red+1
+!                   irow=idir1_red+(ipert1_red-1)*nmdir
+!                   correction = cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                   & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16) + correctionsoloS(irow,icol)
+!                   blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok) = real(correction)
+!                   blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok) = aimag(correction)
+!                end do
+!             end do
+!          end do
+!       end do
+
+! !Spin-phonon part
+
+!       correctionsoloSA = four_pi / ucvol  * matmul(forcesS_project,matmul(InvMMatrix,bornA_project)) 
+
+!       do ipert2= 1, natom
+!          do idir2 = 1, 3
+!             icol=(ipert2-1)*3 + idir2
+!             ipert1_red=0
+!             do iat1= mpatpol(1), mpatpol(2)
+!                ipert1= natom + 11 + iat1
+!                ipert1_red= ipert1_red + 1
+!                idir1_red= 0
+!                do idir1= 1, 3
+!                   if (mpdir(idir1)==0) cycle
+!                   idir1_red=idir1_red+1
+!                   irow=idir1_red+(ipert1_red-1)*nmdir
+!                   correction = cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                   & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16) + correctionsoloSA(irow,icol)
+!                   blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok) = real(correction)
+!                   blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok) = aimag(correction)
+!                end do
+!             end do
+!          end do
+!       end do
+
+! !Phonon-spin part
+
+!       correctionsoloAS = four_pi / ucvol  * matmul(forcesA_project,matmul(InvMMatrix,bornS_project)) 
+
+!       ipert2_red= 0
+!       do iat2= mpatpol(1), mpatpol(2)
+!          ipert2= natom + 11 + iat2
+!          ipert2_red= ipert2_red + 1
+!          idir2_red= 0
+!          do idir2= 1, 3
+!             if (mpdir(idir2)==0) cycle
+!             idir2_red= idir2_red + 1
+!             icol=idir2_red+(ipert2_red-1)*nmdir
+!             do ipert1 = 1, natom
+!                do idir1 = 1, 3
+!                   irow= (ipert1-1)*3 + idir1
+!                   correction = cmplx(blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok), &
+!                   & blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok),16)+ correctionsoloAS(irow,icol)
+!                   blkval_fs(1,idir1,ipert1,idir2, ipert2,iblok) = real(correction)
+!                   blkval_fs(2,idir1,ipert1,idir2,ipert2,iblok) = aimag(correction)
+!                end do
+!             end do
+!          end do
+!       end do
+
+!    end subroutine non_analytic_correction_extended
+! ! !!***
 
 end module m_ddb_magpen
 !!***

@@ -1240,6 +1240,10 @@ subroutine mag_penalty(c_dft,mpi_enreg,rhor,nv_constr_dft_r,xred,qgbt,use_gbt)
  ABI_MALLOC(coeffs_constr_dft,(nspden,natom))
  ABI_MALLOC(intgden,(nspden,natom))
 
+! RG: Must be zeroed for the atoms that come  with spinat = 0 under magcocon = 1. These atoms do not enter the loop
+! leading to unitialized values that create problems
+ coeffs_constr_dft = zero
+
 !We need the integrated magnetic moments and the smoothing function
  call calcdenmagsph(mpi_enreg,natom,nfftf,c_dft%ngfftf,nspden,ntypat,&
                     c_dft%ratsm,c_dft%ratsph,rhor,c_dft%rprimd,c_dft%typat,xred,1,cplex1,qgbt,use_gbt,intgden=intgden,rhomag=rhomag)
