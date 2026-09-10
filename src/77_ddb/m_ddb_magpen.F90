@@ -2388,7 +2388,7 @@ contains
  end subroutine mp_d3etot_print
 !!***
 
-!!****f* m_ddb_magpen/non_analytic_correction
+!!****f* m_ddb_magpen/non_analytic_correction RG
 !! NAME
 !!  non_analytic_correction
 !!
