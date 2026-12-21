@@ -54,6 +54,7 @@ module m_forstr
  use m_pawfgr,           only : pawfgr_type
  use m_pawcprj,          only : pawcprj_type, pawcprj_alloc, pawcprj_free, pawcprj_get, pawcprj_reorder, pawcprj_getdim
  use m_paw_dfpt,         only : pawgrnl
+ use m_dens,             only : v_constr_save   ! PATCH (pawforcefix)
  use libxc_functionals,  only : libxc_functionals_is_hybrid
  use m_stress,           only : stress
  use m_forces,           only : forces
@@ -453,6 +454,12 @@ subroutine forstr(atindx1,cg,cprj,diffor,dtefield,dtset,eigen,electronpositron,e
          vlocal(ifft,ispden)=vxc(ifft,ispden)
        end do
      end do
+   end if
+!  PATCH (pawforcefix): the Hamiltonian (vtrial -> Dij) contains the constraining potential, so must the nhat force term
+   if (dtset%magconon/=0 .and. allocated(v_constr_save)) then
+     if (size(v_constr_save,1)==nfftf .and. size(v_constr_save,2)==dtset%nspden) then
+       vlocal(:,:)=vlocal(:,:)+v_constr_save(:,:)
+     end if
    end if
    ucvol_=ucvol
 #if defined HAVE_BIGDFT
