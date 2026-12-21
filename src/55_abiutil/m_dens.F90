@@ -128,6 +128,11 @@ end type constrained_dft_t
 
 !!***
 
+! PATCH (pawforcefix): last constraining potential computed by mag_penalty (fine grid, nfftf x nspden).
+! Used by the PAW nhat/Dij force term (pawgrnl), which otherwise misses -int v_constr d(nhat)/dR,
+! making PAW forces inconsistent with the constrained energy (Maxwell relation violated in canted states).
+ real(dp), allocatable, save, public :: v_constr_save(:,:)
+
 CONTAINS
 
 !----------------------------------------------------------------------
@@ -521,7 +526,10 @@ subroutine add_atomic_fcts(natom,nspden,rprimd,mpi_enreg,nfft,ngfft,ntypat,optio
 !-------------------------------------------
  do iatom=1,natom
 
-   if(sum(coeffs_constr_dft(1:nspden,iatom)**2)<tol12)then
+   ! PATCH (tolfix): was  if(sum(coeffs_constr_dft(1:nspden,iatom)**2)<tol12) cycle
+   ! which switched the constraint OFF whenever |coeff| < 1e-6 (e.g. penalty 2*lambda*|m_perp| < 1e-6).
+   ! Now only atoms with exactly zero coefficients (unconstrained, e.g. spinat=0 under magconon 1) are skipped.
+   if(all(coeffs_constr_dft(1:nspden,iatom)==zero))then
      cycle
    endif
 
@@ -1240,7 +1248,7 @@ subroutine mag_penalty(c_dft,mpi_enreg,rhor,nv_constr_dft_r,xred,qgbt,use_gbt)
  ABI_MALLOC(coeffs_constr_dft,(nspden,natom))
  ABI_MALLOC(intgden,(nspden,natom))
 
-! RG: Must be zeroed for the atoms that come  with spinat = 0 under magcocon = 1. These atoms do not enter the loop
+! RG (coeffzero): Must be zeroed for the atoms that come  with spinat = 0 under magcocon = 1. These atoms do not enter the loop
 ! leading to unitialized values that create problems
  coeffs_constr_dft = zero
 
@@ -1334,6 +1342,13 @@ subroutine mag_penalty(c_dft,mpi_enreg,rhor,nv_constr_dft_r,xred,qgbt,use_gbt)
  option=0
  call add_atomic_fcts(natom,nspden,c_dft%rprimd,mpi_enreg,nfftf,c_dft%ngfftf,ntypat,option,c_dft%ratsph, &
    c_dft%ratsm,c_dft%typat,coeffs_constr_dft,nv_constr_dft_r,xred) ! Ben change: add ratsm
+
+!PATCH (pawforcefix): keep a copy of the constraining potential for the PAW force term
+ if (allocated(v_constr_save)) then
+   if (size(v_constr_save,1)/=nfftf .or. size(v_constr_save,2)/=nspden) deallocate(v_constr_save)
+ end if
+ if (.not.allocated(v_constr_save)) allocate(v_constr_save(nfftf,nspden))
+ v_constr_save(:,:)=nv_constr_dft_r(:,:)
 
  ABI_FREE(coeffs_constr_dft)
  ABI_FREE(intgden)
@@ -2293,9 +2308,9 @@ real(dp),intent(in),optional :: ziontypat(ntypat)
            call vcart2ylm(mag_cart, mag_r, mag_theta, mag_phi)
            call atomdata_from_znucl(atom, znucl(typat(iatom)))
          if(option/=21)then
-           write(msg, '(i5,a3,f10.5,f16.6,a,6f12.6)' ) iatom,atom%symbol,ratsph(typat(iatom)),intgden(icplex,1,iatom),'  ',mag_r,mag_cart(1),mag_cart(2),mag_cart(3),mag_theta,mag_phi
+           write(msg, '(i5,a3,f10.5,f24.12,a,6f24.12)' ) iatom,atom%symbol,ratsph(typat(iatom)),intgden(icplex,1,iatom),'  ',mag_r,mag_cart(1),mag_cart(2),mag_cart(3),mag_theta,mag_phi
          else
-           write(msg, '(i5,a3,f10.5,f16.6,a,6f12.6)' ) iatom,atom%symbol,ratsph(typat(iatom)),-intgden(icplex,1,iatom),'  ',mag_r,mag_cart(1),mag_cart(2),mag_cart(3),mag_theta,mag_phi
+           write(msg, '(i5,a3,f10.5,f24.12,a,6f24.12)' ) iatom,atom%symbol,ratsph(typat(iatom)),-intgden(icplex,1,iatom),'  ',mag_r,mag_cart(1),mag_cart(2),mag_cart(3),mag_theta,mag_phi
          endif
          if(option==1 .and. present(ziontypat))&
 &          write(msg, '(a,f14.6)') trim(msg),ziontypat(typat(iatom))-intgden(icplex,1,iatom)

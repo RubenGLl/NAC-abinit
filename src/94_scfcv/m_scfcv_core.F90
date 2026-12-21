@@ -50,7 +50,8 @@ module m_scfcv_core
  use defs_datatypes,     only : pseudopotential_type
  use defs_abitypes,      only : MPI_type
  use m_berryphase_new,   only : update_e_field_vars
- use m_dens,             only : constrained_dft_t, constrained_dft_ini, constrained_dft_free, calcdenmagsph, calmaxdifmag
+ use m_dens,             only : constrained_dft_t, constrained_dft_ini, constrained_dft_free, calcdenmagsph, calmaxdifmag, &
+&                               v_constr_save   ! PATCH (pawforcefix)
  use m_time,             only : timab
  use m_fstrings,         only : int2char4, sjoin, itoa
  use m_symtk,            only : symmetrize_xred
@@ -2955,6 +2956,12 @@ subroutine etotfor(atindx1,deltae,diffor,dtefield,dtset,&
            vlocal(ifft,ispden)=vxc(ifft,ispden)
          end do
        end do
+     end if
+!    PATCH (pawforcefix): include the constraining potential, as in the Hamiltonian
+     if (dtset%magconon/=0 .and. allocated(v_constr_save)) then
+       if (size(v_constr_save,1)==nfft .and. size(v_constr_save,2)==dtset%nspden) then
+         vlocal(:,:)=vlocal(:,:)+v_constr_save(:,:)
+       end if
      end if
      ucvol_=ucvol
 #if defined HAVE_BIGDFT
